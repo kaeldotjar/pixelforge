@@ -37,7 +37,7 @@ import { ReferenceImageWindow } from './components/ReferenceImageWindow';
 import { TimelinePanel } from './components/TimelinePanel';
 import { ToolOptionsBar } from './components/ToolOptionsBar';
 import { packedToCss } from './engine/color';
-import { ToolId, useEditorStore } from './store/editorStore';
+import { flushEmergencySaveSync, ToolId, useEditorStore } from './store/editorStore';
 
 const TOOLS: { id: ToolId; label: string; shortcut: string; icon: React.ReactNode }[] = [
   { id: 'pencil', label: 'Pencil', shortcut: 'B', icon: <Pencil size={18} /> },
@@ -68,6 +68,7 @@ export const App: React.FC = () => {
   const canRedo = useEditorStore((s) => s.canRedo);
   const prefs = useEditorStore((s) => s.prefs);
   const grids = useEditorStore((s) => s.grids);
+  const saveStatus = useEditorStore((s) => s.saveStatus);
   const statusToast = useEditorStore((s) => s.statusToast);
   const layers = useEditorStore((s) => s.layers);
   const activeLayerId = useEditorStore((s) => s.activeLayerId);
@@ -81,7 +82,7 @@ export const App: React.FC = () => {
   const redo = useEditorStore((s) => s.redo);
   const updatePrefs = useEditorStore((s) => s.updatePrefs);
   const updateGrids = useEditorStore((s) => s.updateGrids);
-  const initGallery = useEditorStore((s) => s.initGallery);
+  const hydrateLastSession = useEditorStore((s) => s.hydrateLastSession);
 
   const [galleryOpen, setGalleryOpen] = useState(false);
   const [exportModal, setExportModal] = useState<{
@@ -91,9 +92,35 @@ export const App: React.FC = () => {
   const [radialOpen, setRadialOpen] = useState(false);
   const [mobileDrawer, setMobileDrawer] = useState<'none' | 'colors' | 'layers'>('none');
 
+  // Auto-restore exact project & workspace on boot, and flush synchronously on refresh/tab-hide!
   useEffect(() => {
-    void initGallery();
-  }, [initGallery]);
+    void hydrateLastSession();
+
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      const persistedOk = flushEmergencySaveSync();
+      if (!persistedOk) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
+    const onPageHide = () => {
+      flushEmergencySaveSync();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushEmergencySaveSync();
+      }
+    };
+
+    window.addEventListener('beforeunload', onBeforeUnload);
+    window.addEventListener('pagehide', onPageHide);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      window.removeEventListener('pagehide', onPageHide);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [hydrateLastSession]);
 
   // Industry-standard keyboard shortcuts (iPad Smart/BT Keyboard + Desktop)
   useEffect(() => {
@@ -263,6 +290,17 @@ export const App: React.FC = () => {
                 className="project-title-input"
                 aria-label="Project Name"
               />
+              <span
+                className={`save-status-dot ${saveStatus}`}
+                title={
+                  saveStatus === 'saved'
+                    ? 'All changes saved locally — safe to refresh'
+                    : 'Auto-saving changes...'
+                }
+              >
+                <i />
+                <span className="hide-xs">{saveStatus === 'saved' ? 'Saved' : 'Saving'}</span>
+              </span>
             </div>
 
             <div className="topbar-center">

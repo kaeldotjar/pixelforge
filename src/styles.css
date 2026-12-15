@@ -2423,3 +2423,35 @@ select {
   font-weight: 600;
   color: #fff;
 }
+
+/* ============================================================================
+   Anti-Pull-to-Refresh & Auto-Save Status Pill
+   ============================================================================ */
+html,
+body {
+  overscroll-behavior: none;
+  overscroll-behavior-y: none;
+}
+
+.save-status-dot {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  padding: 2px 6px;
+  border-radius: 10px;
+}
+
+.save-status-dot i {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #36d399;
+}
+
+.save-status-dot.saving i {
+  background: #fbbf24;
+}

@@ -228,15 +228,17 @@ export interface EditorState {
   // Grids & Preferences
   grids: GridSettings;
   prefs: PreferencesState;
+  saveStatus: 'saved' | 'saving';
   statusToast: string | null;
 
   // Project Actions
   initGallery: () => Promise<void>;
-  createNewProject: (name: string, width: number, height: number) => void;
+  hydrateLastSession: () => Promise<void>;
+  createNewProject: (name: string, width: number, height: number, skipAutoSave?: boolean) => void;
   openProjectById: (id: string) => Promise<void>;
   deleteProjectById: (id: string) => Promise<void>;
   saveCurrentProject: () => Promise<void>;
-  serializeCurrentProject: () => SerializedPxlProject;
+  serializeCurrentProject: (skipThumbnail?: boolean) => SerializedPxlProject;
   importSerializedProject: (proj: SerializedPxlProject) => Promise<void>;
   setScreen: (screen: 'gallery' | 'editor') => void;
   setProjectName: (name: string) => void;
@@ -334,12 +336,94 @@ export interface EditorState {
   updatePrefs: (patch: Partial<PreferencesState>) => void;
 }
 
+const LAST_PROJECT_ID_KEY = 'pixelforge_last_project_id';
+const EMERGENCY_SNAPSHOT_KEY = 'pixelforge_emergency_recovery';
+const WORKSPACE_PREFS_KEY = 'pixelforge_workspace_prefs';
+
 let autoSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let hasPendingAutoSave = false;
+let hasBootHydrated = false;
+
+function safeStorageGet(key: string): string | null {
+  try {
+    if (typeof localStorage !== 'undefined') return localStorage.getItem(key);
+  } catch {
+    // Ignore restricted storage
+  }
+  return null;
+}
+
+function safeStorageSet(key: string, value: string): boolean {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(key, value);
+      return true;
+    }
+  } catch {
+    // QuotaExceededError or private mode restriction
+  }
+  return false;
+}
+
+function safeStorageRemove(key: string): void {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.removeItem(key);
+  } catch {
+    // Ignore
+  }
+}
+
+function persistWorkspacePrefs(): void {
+  const s = useEditorStore.getState();
+  safeStorageSet(
+    WORKSPACE_PREFS_KEY,
+    JSON.stringify({
+      primaryColor: s.primaryColor,
+      secondaryColor: s.secondaryColor,
+      activeTool: s.activeTool,
+      brushSize: s.brushSize,
+      prefs: s.prefs,
+      grids: s.grids,
+      onionSkin: s.onionSkin,
+      timelineOpen: s.timelineOpen,
+    })
+  );
+}
+
 function scheduleAutoSave(saveFn: () => Promise<void>) {
+  hasPendingAutoSave = true;
+  if (typeof indexedDB !== 'undefined') {
+    useEditorStore.setState({ saveStatus: 'saving' });
+  }
   if (autoSaveTimer) clearTimeout(autoSaveTimer);
   autoSaveTimer = setTimeout(() => {
+    autoSaveTimer = null;
     void saveFn();
-  }, 1200);
+  }, 250);
+}
+
+/**
+ * Synchronously snapshots any pending unsaved stroke/project changes to localStorage
+ * right before page refresh, tab close, or iPadOS app switch.
+ * Returns true if everything is safely persisted; false if browser should show a confirm prompt.
+ */
+export function flushEmergencySaveSync(): boolean {
+  persistWorkspacePrefs();
+  if (!hasPendingAutoSave && !runtimeFloating) return true;
+
+  if (autoSaveTimer) {
+    clearTimeout(autoSaveTimer);
+    autoSaveTimer = null;
+  }
+
+  const st = useEditorStore.getState();
+  if (st.layers.length === 0 || st.frames.length === 0) return true;
+
+  const serialized = st.serializeCurrentProject(true);
+  safeStorageSet(LAST_PROJECT_ID_KEY, serialized.id);
+  const ok = safeStorageSet(EMERGENCY_SNAPSHOT_KEY, JSON.stringify(serialized));
+  void st.saveCurrentProject();
+  return ok;
 }
 
 export const useEditorStore = create<EditorState>((set, get) => {
@@ -460,12 +544,79 @@ export const useEditorStore = create<EditorState>((set, get) => {
       sPenButtonAction: 'eyedropper',
       focusMode: false,
     },
+    saveStatus: 'saved',
     statusToast: null,
 
     initGallery: async () => {
       const persisted = await requestPersistentStorage();
       const list = await listProjectSummariesFromDB();
       set({ storagePersisted: persisted, galleryProjects: list });
+    },
+
+    hydrateLastSession: async () => {
+      if (hasBootHydrated) return;
+      hasBootHydrated = true;
+
+      // 1. Restore UI & tool workspace preferences
+      const rawPrefs = safeStorageGet(WORKSPACE_PREFS_KEY);
+      if (rawPrefs) {
+        try {
+          const parsed = JSON.parse(rawPrefs);
+          set((s) => ({
+            primaryColor: typeof parsed.primaryColor === 'number' ? parsed.primaryColor : s.primaryColor,
+            secondaryColor:
+              typeof parsed.secondaryColor === 'number' ? parsed.secondaryColor : s.secondaryColor,
+            brushSize: typeof parsed.brushSize === 'number' ? parsed.brushSize : s.brushSize,
+            prefs: parsed.prefs ? { ...s.prefs, ...parsed.prefs } : s.prefs,
+            grids: parsed.grids ? { ...s.grids, ...parsed.grids } : s.grids,
+            onionSkin: parsed.onionSkin ? { ...s.onionSkin, ...parsed.onionSkin } : s.onionSkin,
+            timelineOpen:
+              typeof parsed.timelineOpen === 'boolean' ? parsed.timelineOpen : s.timelineOpen,
+          }));
+        } catch {
+          // Ignore malformed prefs
+        }
+      }
+
+      if (typeof indexedDB === 'undefined') return;
+      const persisted = await requestPersistentStorage();
+
+      // 2. Recover emergency synchronous refresh buffer if page was reloaded mid-debounce!
+      const rawEmergency = safeStorageGet(EMERGENCY_SNAPSHOT_KEY);
+      if (rawEmergency) {
+        try {
+          const recovered = JSON.parse(rawEmergency) as SerializedPxlProject;
+          if (recovered?.format === 'pixelforge-pxl' && recovered.width && recovered.height) {
+            safeStorageRemove(EMERGENCY_SNAPSHOT_KEY);
+            await get().importSerializedProject(recovered);
+            const list = await listProjectSummariesFromDB();
+            set({ storagePersisted: persisted, galleryProjects: list, saveStatus: 'saved' });
+            return;
+          }
+        } catch {
+          safeStorageRemove(EMERGENCY_SNAPSHOT_KEY);
+        }
+      }
+
+      // 3. Load last active project (or most recently edited project) from IndexedDB
+      const list = await listProjectSummariesFromDB();
+      set({ storagePersisted: persisted, galleryProjects: list });
+
+      const lastId = safeStorageGet(LAST_PROJECT_ID_KEY);
+      const targetId =
+        lastId && list.some((p) => p.id === lastId) ? lastId : (list[0]?.id ?? null);
+
+      if (targetId) {
+        const proj = await loadProjectFromDB(targetId);
+        if (proj) {
+          await get().importSerializedProject(proj);
+          set({ saveStatus: 'saved' });
+          return;
+        }
+      }
+
+      // First-time user: persist the initial blank project cleanly
+      await get().saveCurrentProject();
     },
 
     showToast: (msg: string) => {
@@ -477,7 +628,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
       }, 2200);
     },
 
-    createNewProject: (name: string, width: number, height: number) => {
+    createNewProject: (name: string, width: number, height: number, skipAutoSave = false) => {
       const w = Math.max(4, Math.min(2048, Math.floor(width)));
       const h = Math.max(4, Math.min(2048, Math.floor(height)));
       const layer1Id = uid('layer');
@@ -532,21 +683,28 @@ export const useEditorStore = create<EditorState>((set, get) => {
         canRedo: false,
         hasSelection: false,
         hasFloatingSelection: false,
+        floatingAngleDeg: 0,
         renderRevision: s.renderRevision + 1,
       }));
-      scheduleAutoSave(get().saveCurrentProject);
+      if (!skipAutoSave) {
+        safeStorageSet(LAST_PROJECT_ID_KEY, get().projectId);
+        scheduleAutoSave(get().saveCurrentProject);
+      }
     },
 
-    serializeCurrentProject: (): SerializedPxlProject => {
+    serializeCurrentProject: (skipThumbnail = false): SerializedPxlProject => {
       get().commitFloatingSelection();
       const state = get();
-      const activeFrame = state.frames[state.activeFrameIndex] ?? state.frames[0];
-      runtimeCompositor.markAllDirty();
-      runtimeCompositor.compositeDirty(state.layers, (lid) => {
-        const cid = activeFrame ? state.celMatrix[lid]?.[activeFrame.id] : undefined;
-        return cid ? runtimeCels.get(cid) : undefined;
-      });
-      const thumb = generateThumbnailDataUrl(state.width, state.height, runtimeCompositor.buffer32);
+      let thumb: string | undefined;
+      if (!skipThumbnail) {
+        const activeFrame = state.frames[state.activeFrameIndex] ?? state.frames[0];
+        runtimeCompositor.markAllDirty();
+        runtimeCompositor.compositeDirty(state.layers, (lid) => {
+          const cid = activeFrame ? state.celMatrix[lid]?.[activeFrame.id] : undefined;
+          return cid ? runtimeCels.get(cid) : undefined;
+        });
+        thumb = generateThumbnailDataUrl(state.width, state.height, runtimeCompositor.buffer32);
+      }
 
       // Serialize only referenced unique cels (Linked Cels serialize once!)
       const celsRecord: Record<string, ReturnType<typeof serializeSurface>> = {};
@@ -586,10 +744,13 @@ export const useEditorStore = create<EditorState>((set, get) => {
       if (typeof indexedDB === 'undefined') return;
       const state = get();
       if (state.layers.length === 0 || state.frames.length === 0) return;
-      const serialized = state.serializeCurrentProject();
+      const serialized = state.serializeCurrentProject(false);
       await saveProjectToDB(serialized);
+      safeStorageSet(LAST_PROJECT_ID_KEY, serialized.id);
+      safeStorageRemove(EMERGENCY_SNAPSHOT_KEY);
+      hasPendingAutoSave = false;
       const list = await listProjectSummariesFromDB();
-      set({ galleryProjects: list });
+      set({ galleryProjects: list, saveStatus: 'saved' });
     },
 
     openProjectById: async (id: string) => {
@@ -678,12 +839,16 @@ export const useEditorStore = create<EditorState>((set, get) => {
       }));
 
       if (typeof indexedDB !== 'undefined') {
+        safeStorageSet(LAST_PROJECT_ID_KEY, get().projectId);
         await get().saveCurrentProject();
       }
     },
 
     deleteProjectById: async (id: string) => {
       await deleteProjectFromDB(id);
+      if (safeStorageGet(LAST_PROJECT_ID_KEY) === id) {
+        safeStorageRemove(LAST_PROJECT_ID_KEY);
+      }
       const list = await listProjectSummariesFromDB();
       set({ galleryProjects: list });
     },
@@ -2026,18 +2191,22 @@ export const useEditorStore = create<EditorState>((set, get) => {
       scheduleAutoSave(get().saveCurrentProject);
     },
 
-    updateGrids: (patch) =>
+    updateGrids: (patch) => {
       set((s) => ({
         grids: { ...s.grids, ...patch },
         renderRevision: s.renderRevision + 1,
-      })),
+      }));
+      persistWorkspacePrefs();
+    },
 
-    updatePrefs: (patch) =>
+    updatePrefs: (patch) => {
       set((s) => ({
         prefs: { ...s.prefs, ...patch },
-      })),
+      }));
+      persistWorkspacePrefs();
+    },
   };
 });
 
-// Initialize default 64x64 project immediately
-useEditorStore.getState().createNewProject('Untitled Sprite', 64, 64);
+// Initialize default in-memory 64x64 canvas without overwriting IndexedDB before session hydration
+useEditorStore.getState().createNewProject('Untitled Sprite', 64, 64, true);
