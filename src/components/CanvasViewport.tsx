@@ -45,11 +45,13 @@ export const CanvasViewport: React.FC<{
   const containerRef = useRef<HTMLDivElement | null>(null);
   const displayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const backingCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const backingGenRef = useRef<number>(0);
   const onionCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const onionCacheKeyRef = useRef<string>('');
   const hasOnionPixelsRef = useRef<boolean>(false);
   const pingPongDirRef = useRef<1 | -1>(1);
 
+  const projectId = useEditorStore((s) => s.projectId);
   const width = useEditorStore((s) => s.width);
   const height = useEditorStore((s) => s.height);
   const layers = useEditorStore((s) => s.layers);
@@ -117,13 +119,13 @@ export const CanvasViewport: React.FC<{
   const isHoldEyedropperRef = useRef<boolean>(false);
   const antsOffsetRef = useRef<number>(0);
 
-  // Fit canvas on new document dimension change
+  // Fit canvas on new document or restored project session
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
     useEditorStore.getState().fitViewport(rect.width, rect.height);
-  }, [width, height]);
+  }, [width, height, projectId]);
 
   // Track Spacebar for temporary Pan
   useEffect(() => {
@@ -219,12 +221,18 @@ export const CanvasViewport: React.FC<{
       backing.height = st.height;
     }
 
-    if (didComposite || resizedBacking || overlay) {
+    if (
+      didComposite ||
+      resizedBacking ||
+      overlay ||
+      backingGenRef.current !== runtimeCompositor.generation
+    ) {
       const bctx = backing.getContext('2d');
       if (bctx) {
         const imgData = bctx.createImageData(st.width, st.height);
         new Uint32Array(imgData.data.buffer).set(runtimeCompositor.buffer32);
         bctx.putImageData(imgData, 0, 0);
+        backingGenRef.current = runtimeCompositor.generation;
       }
     }
 
@@ -547,6 +555,7 @@ export const CanvasViewport: React.FC<{
     paintViewport();
   }, [
     paintViewport,
+    projectId,
     width,
     height,
     layers,

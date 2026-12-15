@@ -28,10 +28,13 @@ export interface LayerNode {
  * Dirty-tile layer compositor supporting Groups, Blend Modes, Opacity, and Clipping Masks.
  * Only recomposites modified 64x64 tiles so 1024x1024 canvases paint at 60-120 FPS.
  */
+let nextCompositorGeneration = 1;
+
 export class LayerCompositor {
   width: number;
   height: number;
   buffer32: Uint32Array;
+  generation: number;
   private dirtyTiles: Set<number> = new Set();
   private allDirty = true;
   private scratchBase = new Uint32Array(TILE_AREA);
@@ -41,6 +44,7 @@ export class LayerCompositor {
     this.width = width;
     this.height = height;
     this.buffer32 = new Uint32Array(width * height);
+    this.generation = nextCompositorGeneration++;
   }
 
   resize(width: number, height: number): void {
@@ -139,6 +143,7 @@ export class LayerCompositor {
 
     this.allDirty = false;
     this.dirtyTiles.clear();
+    this.generation = nextCompositorGeneration++;
     return true;
   }
 
